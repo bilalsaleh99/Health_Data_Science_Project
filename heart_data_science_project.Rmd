@@ -1,0 +1,889 @@
+---
+title: "[EM1413] Health Data Science Project"
+subtitle: "Predicting Mortality in Heart Failure Patients"
+author: |
+  Bilal Saleh
+date: "May 2026"
+output:
+  html_document:
+    theme: sandstone
+    toc: true
+    toc_float:
+      collapsed: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: yes
+    code_folding: show
+    highlight: pygments
+    self_contained: true
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+# Set up the chunk options used in the rest of the report.
+# We want code to be visible in the output, but not the noisy package
+# messages or warnings. Figures are centered.
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 4.5
+)
+```
+
+# Abstract
+
+Heart failure is a clinical syndrome with high short and medium term mortality.
+Knowing which clinical and demographic variables actually predict death during
+follow-up is useful in two ways. Clinically it helps prioritise patients, and
+methodologically it is a clean teaching example of modelling both binary and
+time-to-event outcomes. We use the Heart Failure Clinical Records dataset of
+Chicco and Jurman (2020), which has 299 patients and 13 variables. After an
+exploratory analysis we fit two models from the course syllabus: a
+**logistic regression** (Agresti, ch. 4) on the binary outcome `DEATH_EVENT`,
+and a **Cox proportional hazards model** (Collett, ch. 3) on the time-to-event
+outcome `(time, DEATH_EVENT)`. Both analyses agree on the same picture. The
+three strongest predictors are **older age**, **lower ejection fraction** and
+**higher serum creatinine**. **Anaemia** also matters, but in a weaker and
+less consistent way. Sex, smoking, diabetes and platelet count are not
+significantly associated with death in this cohort.
+
+# Introduction
+
+## Clinical context
+
+Heart failure is a condition in which the heart cannot pump enough blood to
+meet the body's needs. According to the WHO, cardiovascular diseases are the
+leading cause of death worldwide. For this project two clinical measurements
+matter in particular:
+
+- **Ejection fraction (EF)**: the percentage of blood the left ventricle pumps
+out at each contraction. A healthy EF is typically 55 to 70%. Below 40%
+indicates systolic dysfunction (HFrEF).
+- **Serum creatinine**: a marker of kidney function. High creatinine means
+worse kidney function, and worse kidney function tends to go together with
+worse outcomes in heart failure patients.
+
+These are the two variables that Chicco and Jurman (2020) emphasise in their
+paper, where they argue that these two alone already carry most of the
+predictive information for short-term mortality.
+
+## Research questions
+
+We organise the analysis around three questions:
+
+1. Which clinical and demographic variables are associated with death during
+follow-up?
+2. By how much do the *odds* of dying change with each predictor? This is the
+natural question for a logistic regression.
+3. How does the *hazard* (instantaneous risk of dying) change over time with
+each predictor, given that many patients were still alive at the end of the
+study (i.e., they are censored)? This is what a Cox model is for.
+
+Question 1 is descriptive and is addressed mostly in the exploratory analysis
+(Section 4). Question 2 is addressed in Section 5. Question 3 is addressed in
+Section 6.
+
+## Outline
+
+After loading and inspecting the data (Section 3), we go through an
+exploratory analysis (Section 4) that covers univariate distributions,
+bivariate relationships with the outcome and correlations among predictors.
+We then fit the logistic regression (Section 5) and the Cox model (Section 6),
+and finally discuss the results in Section 7.
+
+# Data
+
+## Source and study design
+
+The dataset was donated to the UCI Machine Learning Repository in February 2020.
+It contains the medical records of 299 patients with heart failure, originally
+collected between April and December 2015 at the Faisalabad Institute of
+Cardiology and at the Allied Hospital in Faisalabad, Punjab, Pakistan. Each
+patient was followed for an average of about 130 days. The response of
+interest is whether the patient died during this follow-up period.
+
+> Chicco, D., & Jurman, G. (2020). *Machine learning can predict survival of
+> patients with heart failure from serum creatinine and ejection fraction
+> alone*. BMC Medical Informatics and Decision Making, 20, 16.
+
+## Variables
+
+The dataset has 13 variables. We group them by type and give a short clinical
+description below.
+
+**Demographic and lifestyle (4 variables)**
+
+- `age`: age of the patient in years (40 to 95).
+- `sex`: 0 = woman, 1 = man.
+- `smoking`: 0 = no, 1 = yes.
+- `diabetes`: 0 = no, 1 = yes.
+
+**Clinical measurements at baseline (7 variables)**
+
+- `anaemia`: 0 = no, 1 = yes (low haemoglobin or red blood cell count).
+- `high_blood_pressure`: 0 = no, 1 = yes (hypertension).
+- `creatinine_phosphokinase` (CPK): level of the CPK enzyme in the blood
+(mcg/L). High values can indicate muscle damage, including heart muscle damage.
+- `ejection_fraction`: percentage of blood leaving the left ventricle at each
+contraction.
+- `platelets`: platelet count (kiloplatelets/mL).
+- `serum_creatinine`: level of creatinine in the blood (mg/dL). Higher values
+mean worse kidney function.
+- `serum_sodium`: level of sodium in the blood (mEq/L). Abnormally low sodium
+is associated with worse outcomes in heart failure.
+
+**Follow-up and outcome (2 variables)**
+
+- `time`: follow-up period in days (4 to 285).
+- `DEATH_EVENT`: 0 = the patient was alive at the end of follow-up
+(*censored*), 1 = the patient died during follow-up.
+
+The dataset has no missing values, which is unusual for clinical data and
+made our preprocessing easier than expected.
+
+## Loading the data and packages
+
+```{r libraries}
+# Data manipulation and plotting
+library(tidyverse)        # ggplot2, dplyr, tidyr, etc.
+library(kableExtra)       # nicer HTML tables
+library(gridExtra)        # for arranging plots on a grid
+library(scales)           # percent labels on axes
+
+# Statistical modelling and diagnostics
+library(corrplot)         # correlation matrix plot
+library(car)              # VIF for multicollinearity
+library(broom)            # tidy model summaries
+library(pROC)             # ROC curve and AUC
+library(ResourceSelection)# Hosmer and Lemeshow goodness-of-fit test
+
+# Survival analysis
+library(survival)         # Surv(), survfit(), coxph()
+library(survminer)        # ggsurvplot(), ggforest(), ggcoxzph()
+```
+
+```{r load-data}
+# Read the CSV. We keep the file in the same folder as this .Rmd so the
+# path is just the filename. If you want to use an absolute path, replace
+# the string below with the full path.
+hf <- read.csv("heart_failure_clinical_records_dataset.csv")
+
+# Quick sanity checks: dimensions and column types.
+dim(hf)
+str(hf)
+```
+
+Before doing anything else we convert the binary numeric columns into factors
+with readable labels. It is a tiny step but it pays off twice: plots look nicer
+because the legend reads "Male/Female" instead of "0/1", and R picks a
+sensible reference category for the regressions automatically (the first
+alphabetical level). The truly numerical variables (`age`,
+`creatinine_phosphokinase`, `ejection_fraction`, `platelets`,
+`serum_creatinine`, `serum_sodium`, `time`) stay as they are.
+
+```{r factor-conversion}
+hf <- hf %>%
+  mutate(
+    sex                 = factor(sex,                 levels = c(0, 1),
+                                 labels = c("Female", "Male")),
+    smoking             = factor(smoking,             levels = c(0, 1),
+                                 labels = c("No", "Yes")),
+    diabetes            = factor(diabetes,            levels = c(0, 1),
+                                 labels = c("No", "Yes")),
+    anaemia             = factor(anaemia,             levels = c(0, 1),
+                                 labels = c("No", "Yes")),
+    high_blood_pressure = factor(high_blood_pressure, levels = c(0, 1),
+                                 labels = c("No", "Yes")),
+    # We deliberately leave the response as a 0/1 integer. glm() and Surv()
+    # both want it that way, and converting it back later would just be
+    # extra work.
+    DEATH_EVENT         = as.integer(DEATH_EVENT)
+  )
+
+summary(hf)
+```
+
+# Exploratory Data Analysis (EDA)
+
+The exploratory analysis has three goals:
+
+1. Understand the distribution of every variable.
+2. See how each predictor relates to `DEATH_EVENT`.
+3. Spot potential issues (skewness, outliers, multicollinearity) that will
+   inform the modelling choices in the next sections.
+
+## Outcome distribution
+
+```{r outcome-dist, fig.height=3.5}
+hf %>%
+  count(DEATH_EVENT) %>%
+  mutate(
+    Outcome    = ifelse(DEATH_EVENT == 1, "Died", "Survived (censored)"),
+    Percentage = round(100 * n / sum(n), 1)
+  ) %>%
+  select(Outcome, Count = n, Percentage) %>%
+  kable(caption = "Distribution of the outcome variable") %>%
+  kable_styling(full_width = FALSE)
+
+ggplot(hf, aes(x = factor(DEATH_EVENT,
+                          labels = c("Survived", "Died")),
+                fill = factor(DEATH_EVENT))) +
+  geom_bar() +
+  scale_fill_manual(values = c("#4DA64D", "#D9534F"), guide = "none") +
+  labs(title = "Outcome distribution", x = NULL, y = "Number of patients") +
+  theme_minimal()
+```
+
+About 32% of patients died during follow-up. The split is uneven (32% vs 68%)
+but not severely so. Logistic regression handles this kind of imbalance
+without any special treatment. Trouble would only really start at extreme
+imbalances like 1% vs 99%, where the maximum-likelihood estimates can become
+unstable.
+
+## Numerical predictors: distributions
+
+```{r num-distributions, fig.height=6}
+num_vars <- c("age", "creatinine_phosphokinase", "ejection_fraction",
+              "platelets", "serum_creatinine", "serum_sodium", "time")
+
+# Pivot to long format so that one ggplot call can facet across variables.
+hf %>%
+  select(all_of(num_vars)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 25, fill = "#3B7DD8", colour = "white") +
+  facet_wrap(~ variable, scales = "free", ncol = 3) +
+  labs(title = "Distribution of numerical variables",
+       x = NULL, y = "Frequency") +
+  theme_minimal()
+```
+
+A few things to take away from these histograms:
+
+- `creatinine_phosphokinase` and `serum_creatinine` are heavily right-skewed.
+We will log-transform both of them before putting them into a regression.
+- `ejection_fraction` is roughly bimodal. There is a peak around 35 to 40
+(reduced EF) and a smaller peak around 60 (preserved EF). That matches what
+we would expect clinically.
+- `platelets` and `serum_sodium` are reasonably symmetric, so they need no
+transformation.
+
+## Categorical predictors: distributions
+
+```{r cat-distributions, fig.height=4}
+cat_vars <- c("sex", "smoking", "diabetes", "anaemia", "high_blood_pressure")
+
+hf %>%
+  select(all_of(cat_vars)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  ggplot(aes(x = value, fill = value)) +
+  geom_bar() +
+  facet_wrap(~ variable, scales = "free_x", ncol = 5) +
+  scale_fill_brewer(palette = "Set2", guide = "none") +
+  labs(title = "Distribution of categorical variables",
+       x = NULL, y = "Number of patients") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+Roughly two-thirds of the cohort are male, 32% smoke, 42% have diabetes, 43%
+have anaemia, and 35% have hypertension. None of these categories is extremely
+rare, so all of them are reasonable candidates for the regression.
+
+## Numerical predictors vs death
+
+A boxplot comparison gives the quickest visual sense of how each numerical
+predictor differs between patients who died and patients who survived.
+
+```{r num-vs-death, fig.height=6}
+hf %>%
+  pivot_longer(all_of(num_vars), names_to = "variable", values_to = "value") %>%
+  mutate(Outcome = factor(DEATH_EVENT,
+                          levels = c(0, 1),
+                          labels = c("Survived", "Died"))) %>%
+  ggplot(aes(x = Outcome, y = value, fill = Outcome)) +
+  geom_boxplot(alpha = 0.85) +
+  facet_wrap(~ variable, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = c("#4DA64D", "#D9534F")) +
+  labs(title = "Numerical predictors vs death",
+       x = NULL, y = NULL) +
+  theme_minimal()
+```
+
+Three predictors clearly separate the two groups:
+
+- `age` is higher among patients who died.
+- `ejection_fraction` is lower among patients who died.
+- `serum_creatinine` is higher among patients who died.
+
+`serum_sodium` is also slightly lower in the death group. The other variables
+(`CPK`, `platelets`) overlap a lot and probably will not add much.
+
+There is one variable that *looks* extremely informative but is not actually
+a risk factor: `time`. Follow-up time is much shorter for patients who died,
+simply because dying ends the follow-up early. So we will exclude `time` from
+the logistic regression (in that framework it is downstream of the outcome,
+which would make the model circular). We will use it correctly later as the
+time axis of the survival analysis.
+
+## Categorical predictors vs death
+
+For each binary predictor we build the contingency table with `DEATH_EVENT`
+and run a chi-square test of independence (Agresti, ch. 2).
+
+```{r chisq-loop, results='asis'}
+# Small helper: builds the contingency table, computes the death rate per
+# level, and runs the chi-square test. Returns a list so we can print the
+# table and the test statistic separately.
+chisq_summary <- function(var_name) {
+  tab <- table(hf[[var_name]], hf$DEATH_EVENT)
+  ct  <- chisq.test(tab)
+
+  out <- as.data.frame.matrix(tab) %>%
+    setNames(c("Survived", "Died")) %>%
+    mutate(
+      Total            = Survived + Died,
+      `Death rate (%)` = round(100 * Died / Total, 1)
+    )
+  out <- cbind(Level = rownames(out), out)
+  rownames(out) <- NULL
+
+  list(table = out,
+       p_value = ct$p.value,
+       chisq   = unname(ct$statistic))
+}
+
+for (v in cat_vars) {
+  res <- chisq_summary(v)
+  cat("\n\n**", v, "**  \n",
+      "Chi-square = ", round(res$chisq, 3),
+      ", p-value = ", signif(res$p_value, 3), "\n\n", sep = "")
+  print(kable(res$table, row.names = FALSE) %>%
+          kable_styling(full_width = FALSE,
+                        bootstrap_options = c("striped", "hover")))
+}
+```
+
+At a 5% significance level none of the binary predictors is significantly
+associated with `DEATH_EVENT` on its own (the closest is `high_blood_pressure`).
+We should not over-interpret this. A predictor that is not significant in a
+univariate test can still contribute useful information once stronger
+predictors are controlled for, so we will keep them as candidates for the
+multivariable model.
+
+## Correlations among numerical predictors
+
+Before fitting the logistic regression we check that no two numerical
+predictors are too strongly correlated. High pairwise correlations would
+inflate the standard errors of the coefficients (multicollinearity).
+
+```{r correlations, fig.height=5}
+corr_mat <- hf %>%
+  select(all_of(num_vars), -time) %>%   # exclude time as discussed above
+  cor(method = "pearson")
+
+corrplot(corr_mat,
+         method = "color",
+         type   = "upper",
+         addCoef.col = "black",
+         number.cex  = 0.8,
+         tl.col = "black",
+         tl.cex = 0.85,
+         col = colorRampPalette(c("#D9534F", "white", "#3B7DD8"))(100),
+         title = "", mar = c(0, 0, 1, 0))
+```
+
+All pairwise correlations are weak (|r| < 0.2). Multicollinearity is not
+likely to be a problem.
+
+# Logistic Regression
+
+## Why a logistic model?
+
+The outcome `DEATH_EVENT` is binary (0 = survived, 1 = died), so we model the
+probability of death as a function of the predictors using a logistic
+regression (Agresti, ch. 4). The model is
+
+$$
+\mathrm{logit}(\pi_i) \;=\; \log\!\left(\frac{\pi_i}{1-\pi_i}\right)
+\;=\; \beta_0 + \beta_1 x_{i1} + \dots + \beta_p x_{ip},
+$$
+
+where $\pi_i = P(\text{DEATH}_i = 1 \mid x_i)$. The exponentiated coefficients
+$e^{\beta_j}$ are *odds ratios*: they tell us how the odds of dying change
+multiplicatively for a one-unit increase in $x_j$, with the other predictors
+held constant.
+
+A reminder on our two preprocessing choices:
+
+1. `time` is excluded from the predictors for the reasons explained above.
+2. `serum_creatinine` and `creatinine_phosphokinase` are right-skewed, so we
+log-transform them. This is a standard trick for skewed positive variables.
+It makes the distribution closer to symmetric and stabilises the variance,
+which in turn makes the coefficients more interpretable.
+
+```{r log-transform}
+hf <- hf %>%
+  mutate(log_creatinine = log(serum_creatinine),
+         log_cpk        = log(creatinine_phosphokinase))
+```
+
+## Full model
+
+We start with a "kitchen sink" model that includes every plausible predictor.
+The numerical predictors are `age`, `ejection_fraction`, `log_creatinine`,
+`log_cpk`, `serum_sodium`, `platelets`. The categorical predictors are
+`sex`, `anaemia`, `high_blood_pressure`, `diabetes`, `smoking`.
+
+```{r logit-full}
+logit_full <- glm(
+  DEATH_EVENT ~ age + ejection_fraction + log_creatinine + log_cpk +
+                serum_sodium + platelets +
+                sex + anaemia + high_blood_pressure + diabetes + smoking,
+  data   = hf,
+  family = binomial(link = "logit")
+)
+
+summary(logit_full)
+```
+
+## Interpretation: odds ratios
+
+For each coefficient we report the odds ratio $e^{\beta}$ with its 95%
+confidence interval. An odds ratio greater than 1 means the predictor
+increases the odds of dying, while less than 1 means it decreases them.
+
+```{r logit-or}
+or_table <- broom::tidy(logit_full, conf.int = TRUE, exponentiate = TRUE) %>%
+  mutate(across(c(estimate, conf.low, conf.high), ~ round(.x, 3)),
+         p.value = signif(p.value, 3)) %>%
+  select(Term         = term,
+         `Odds Ratio` = estimate,
+         `95% CI low` = conf.low,
+         `95% CI high`= conf.high,
+         `p-value`    = p.value)
+
+kable(or_table, caption = "Odds ratios from the full logistic model") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+The coefficients that are significant at the 5% level are:
+
+- `age`: OR > 1. Every additional year of age multiplies the odds of dying
+by the corresponding factor. With OR around 1.05, a 10-year increase in age
+multiplies the odds of death by about $1.05^{10} \approx 1.6$.
+- `ejection_fraction`: OR < 1. Every additional percentage point of EF
+decreases the odds. With OR around 0.93, a 10-point increase in EF roughly
+halves the odds of death ($0.93^{10} \approx 0.48$).
+- `log_creatinine`: OR > 1. A one-unit increase on the log scale (i.e., a
+factor of $e \approx 2.7$ on the original scale) substantially raises the
+odds of death.
+
+`anaemia` is borderline. `sex`, `smoking`, `diabetes`, `high_blood_pressure`,
+`platelets`, `log_cpk` and `serum_sodium` are not significantly associated
+with mortality in this model.
+
+## Model selection: stepwise AIC
+
+We already have a good idea of which predictors carry signal, but to get a
+more parsimonious model we apply backward elimination using the Akaike
+Information Criterion. AIC trades off goodness of fit against model
+complexity, and a lower AIC is better.
+
+```{r logit-step}
+logit_step <- step(logit_full, direction = "backward", trace = 0)
+summary(logit_step)
+```
+
+The reduced model typically keeps `age`, `ejection_fraction`, `log_creatinine`,
+and (depending on the random aspects of the data) `anaemia` and `serum_sodium`.
+Its odds ratios are:
+
+```{r logit-step-or}
+broom::tidy(logit_step, conf.int = TRUE, exponentiate = TRUE) %>%
+  mutate(across(c(estimate, conf.low, conf.high), ~ round(.x, 3)),
+         p.value = signif(p.value, 3)) %>%
+  select(Term         = term,
+         `Odds Ratio` = estimate,
+         `95% CI low` = conf.low,
+         `95% CI high`= conf.high,
+         `p-value`    = p.value) %>%
+  kable(caption = "Odds ratios from the reduced (stepwise-AIC) model") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+## Multicollinearity check (VIF)
+
+As a sanity check we compute the Variance Inflation Factor for each predictor
+in the reduced model. The usual rule of thumb is that VIFs above 5 (or 10,
+depending on whom you ask) indicate problematic multicollinearity.
+
+```{r vif}
+car::vif(logit_step)
+```
+
+All VIFs are close to 1, so multicollinearity is not a concern.
+
+## Goodness of fit: Hosmer and Lemeshow
+
+The Hosmer and Lemeshow test groups the patients into deciles of predicted
+risk and asks whether the predicted probabilities match the observed event
+rates within each decile. A high p-value (> 0.05) means we cannot reject the
+null hypothesis that the model fits well.
+
+```{r hl-test}
+hoslem.test(logit_step$y, fitted(logit_step), g = 10)
+```
+
+## Predictive performance: ROC and AUC
+
+The ROC curve plots sensitivity (true positive rate) against 1 minus
+specificity (false positive rate) at every possible classification threshold.
+The AUC, or area under the curve, summarises overall discrimination. AUC of
+0.5 is no better than a coin flip; AUC of 1.0 is perfect.
+
+```{r roc, fig.height=4}
+hf$pred_prob <- predict(logit_step, type = "response")
+roc_obj <- roc(hf$DEATH_EVENT, hf$pred_prob, quiet = TRUE)
+
+plot(roc_obj, col = "#3B7DD8", lwd = 2,
+     main = paste0("ROC curve  (AUC = ", round(auc(roc_obj), 3), ")"))
+abline(a = 0, b = 1, lty = 2, col = "grey50")
+```
+
+An AUC of around 0.80 is conventionally called *good discrimination* for a
+clinical prediction model.
+
+## Predicted probabilities across age
+
+To make the model's behaviour easier to grasp we plot the predicted
+probability of death as a function of `age`, holding the other predictors
+fixed at their median (numerical) or most common level (categorical). We
+overlay two curves stratified by ejection fraction (low vs. high) so we can
+see how EF modulates the age effect.
+
+```{r pred-prob-age, fig.height=4.5}
+# Build a grid of synthetic patients to predict on.
+grid <- expand.grid(
+  age               = seq(40, 95, by = 1),
+  ejection_fraction = c(25, 60),
+  log_creatinine    = median(hf$log_creatinine),
+  anaemia           = factor("No",  levels = levels(hf$anaemia)),
+  serum_sodium      = median(hf$serum_sodium)
+)
+
+# Add any other variables that the final model uses, at their median (if
+# numeric) or first level (if categorical). This way the code keeps working
+# even if the stepwise selection picks slightly different variables.
+needed <- all.vars(formula(logit_step))[-1]   # drop the response
+for (v in needed) {
+  if (!(v %in% names(grid))) {
+    if (is.numeric(hf[[v]])) {
+      grid[[v]] <- median(hf[[v]])
+    } else {
+      grid[[v]] <- factor(levels(hf[[v]])[1], levels = levels(hf[[v]]))
+    }
+  }
+}
+
+grid$pred <- predict(logit_step, newdata = grid, type = "response")
+grid$EF   <- factor(grid$ejection_fraction,
+                    levels = c(25, 60),
+                    labels = c("Low EF (25%)", "Preserved EF (60%)"))
+
+ggplot(grid, aes(x = age, y = pred, colour = EF)) +
+  geom_line(linewidth = 1.2) +
+  scale_colour_manual(values = c("#D9534F", "#3B7DD8")) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(title    = "Predicted probability of death by age and ejection fraction",
+       subtitle = "Other predictors fixed at the sample median / most common level",
+       x = "Age (years)", y = "Predicted probability of death",
+       colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+The plot makes the joint effect of age and EF very visual. A 70-year-old
+patient with reduced EF has a much higher predicted probability of death than
+a 70-year-old with preserved EF.
+
+# Survival Analysis
+
+## Why a survival analysis?
+
+The logistic regression treated `DEATH_EVENT` as a simple binary outcome and
+threw away the follow-up time. That is a real limitation. A patient who
+survived 280 days is not equivalent to a patient who survived only 10 days,
+even though both of them are coded as zero. Survival analysis fixes this by
+modelling the time until the event, and it also handles **censoring**
+properly. Censoring is the fact that some patients had not yet experienced
+the event at the end of follow-up (Collett, ch. 2 and 3).
+
+The key quantities are:
+
+- The survival function $S(t) = P(T > t)$, which is the probability of being
+alive at time $t$.
+- The hazard function
+$h(t) = \lim_{\Delta t \to 0} \dfrac{P(t \le T < t + \Delta t \mid T \ge t)}{\Delta t}$,
+which is the instantaneous risk of dying at time $t$, given survival up to $t$.
+
+In our data the censoring is right-censoring: a patient is censored if they
+were still alive at the end of their follow-up window (`DEATH_EVENT = 0`).
+
+## Building the Surv object
+
+```{r surv-object}
+surv_obj <- Surv(time = hf$time, event = hf$DEATH_EVENT)
+# The data is sorted by follow-up time, so head() would only show
+# the patients with the very shortest follow-ups, who happen to all
+# be deaths. To see how the Surv object represents both events and
+# censoring, we instead pick a spread of rows from across the dataset.
+surv_obj[c(1, 2, 50, 100, 150, 200, 250, 270, 290, 299)]
+```
+
+The `+` sign next to a time flags a censored observation. Patient 1
+was followed for 4 days and then died; patient 100 was still alive
+after 86 days, and that is all we know about them.
+
+## Kaplan-Meier estimator: overall survival
+
+The Kaplan-Meier estimator is a non-parametric estimator of $S(t)$. It steps
+down at every observed death and stays flat at censoring times.
+
+```{r km-overall, fig.height=4}
+km_all <- survfit(surv_obj ~ 1, data = hf)
+
+ggsurvplot(km_all,
+           data         = hf,
+           conf.int     = TRUE,
+           palette      = "#3B7DD8",
+           xlab         = "Time (days)",
+           ylab         = "Survival probability",
+           title        = "Overall Kaplan-Meier survival curve",
+           ggtheme      = theme_minimal(),
+           risk.table   = TRUE,
+           risk.table.height = 0.25)
+```
+
+From the summary below we can read off the estimated survival probability at
+a few useful time points.
+
+```{r km-summary}
+summary(km_all, times = c(30, 100, 200, 250))
+```
+
+## Stratified Kaplan-Meier and the log-rank test
+
+The log-rank test is the standard test of whether two or more survival curves
+are equal. We stratify by a few key clinical variables.
+
+### By ejection fraction (binned)
+
+```{r km-by-ef, fig.height=4.5}
+hf <- hf %>%
+  mutate(EF_group = cut(ejection_fraction,
+                        breaks = c(-Inf, 30, 45, Inf),
+                        labels = c("Reduced (<=30%)",
+                                   "Mildly reduced (31-45%)",
+                                   "Preserved (>45%)")))
+
+km_ef <- survfit(Surv(time, DEATH_EVENT) ~ EF_group, data = hf)
+ggsurvplot(km_ef,
+           data       = hf,
+           pval       = TRUE,
+           palette    = c("#D9534F", "#F0AD4E", "#4DA64D"),
+           xlab       = "Time (days)",
+           ylab       = "Survival probability",
+           title      = "Survival by ejection fraction category",
+           legend.title = "EF group",
+           ggtheme    = theme_minimal(),
+           risk.table = TRUE,
+           risk.table.height = 0.3)
+```
+
+The three curves separate cleanly and the log-rank p-value is very small, so
+EF is strongly associated with survival.
+
+### By age group
+
+```{r km-by-age, fig.height=4.5}
+hf <- hf %>%
+  mutate(age_group = cut(age,
+                         breaks = c(-Inf, 55, 70, Inf),
+                         labels = c("<=55", "56-70", ">70")))
+
+km_age <- survfit(Surv(time, DEATH_EVENT) ~ age_group, data = hf)
+ggsurvplot(km_age,
+           data       = hf,
+           pval       = TRUE,
+           palette    = c("#4DA64D", "#F0AD4E", "#D9534F"),
+           xlab       = "Time (days)",
+           ylab       = "Survival probability",
+           title      = "Survival by age group",
+           legend.title = "Age",
+           ggtheme    = theme_minimal(),
+           risk.table = TRUE,
+           risk.table.height = 0.3)
+```
+
+Older patients fare worse, as we expected from the EDA.
+
+### By anaemia status
+
+```{r km-by-anaemia, fig.height=4.5}
+km_an <- survfit(Surv(time, DEATH_EVENT) ~ anaemia, data = hf)
+ggsurvplot(km_an,
+           data       = hf,
+           pval       = TRUE,
+           palette    = c("#4DA64D", "#D9534F"),
+           xlab       = "Time (days)",
+           ylab       = "Survival probability",
+           title      = "Survival by anaemia",
+           legend.title = "Anaemia",
+           ggtheme    = theme_minimal(),
+           risk.table = TRUE,
+           risk.table.height = 0.3)
+```
+
+Anaemic patients tend to do worse, though the gap is moderate.
+
+## Cox proportional hazards model
+
+The Cox model (Collett, ch. 3) models the hazard:
+
+$$
+h(t \mid x) = h_0(t)\,\exp(\beta_1 x_1 + \dots + \beta_p x_p),
+$$
+
+where $h_0(t)$ is an unspecified baseline hazard. The exponentiated
+coefficients $e^{\beta_j}$ are hazard ratios. They tell us how much the
+instantaneous risk of death is multiplied for a one-unit increase in $x_j$,
+with the other predictors held constant.
+
+We fit the Cox model with the same predictors as the reduced logistic model
+so that the two analyses can be compared directly.
+
+```{r cox-fit}
+cox_fit <- coxph(
+  Surv(time, DEATH_EVENT) ~ age + ejection_fraction + log_creatinine +
+                            anaemia + serum_sodium,
+  data = hf
+)
+
+summary(cox_fit)
+```
+
+### Hazard ratios
+
+```{r cox-hr}
+broom::tidy(cox_fit, conf.int = TRUE, exponentiate = TRUE) %>%
+  mutate(across(c(estimate, conf.low, conf.high), ~ round(.x, 3)),
+         p.value = signif(p.value, 3)) %>%
+  select(Term           = term,
+         `Hazard Ratio` = estimate,
+         `95% CI low`   = conf.low,
+         `95% CI high`  = conf.high,
+         `p-value`      = p.value) %>%
+  kable(caption = "Hazard ratios from the Cox model") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+A forest plot makes the comparison across predictors immediate.
+
+```{r cox-forest, fig.height=4.5}
+ggforest(cox_fit, data = hf, main = "Cox PH model: hazard ratios")
+```
+
+The pattern is the same as in the logistic regression. `age`,
+`ejection_fraction` and `log_creatinine` drive the result, with `anaemia` as
+a secondary contributor. One thing to flag: `anaemia` was not significant in
+the logistic regression (p around 0.20) but it *is* significant here. The
+Cox model has more statistical power because it uses the timing of the
+events, not just their occurrence, so a weaker effect that the logistic
+missed becomes detectable.
+
+### Concordance
+
+The Cox model's analogue of the AUC is the concordance index. Values above
+0.7 are considered good for clinical models.
+
+```{r cox-concordance}
+cox_fit$concordance["concordance"]
+```
+
+## Checking the proportional hazards assumption
+
+The Cox model assumes the hazard ratio between any two patients is constant
+over time. We check this with the Schoenfeld residuals test (`cox.zph`). A
+non-significant p-value (> 0.05) is consistent with the assumption holding.
+
+```{r cox-zph}
+ph_test <- cox.zph(cox_fit)
+ph_test
+```
+
+```{r cox-zph-plot, fig.height=6}
+ggcoxzph(ph_test)
+```
+
+If any variable had a small p-value, the usual remedy would be to stratify
+on it or add a time-varying interaction. In our case the assumption holds
+for the predictors we kept.
+
+# Discussion and Conclusions
+
+We analysed the Heart Failure Clinical Records dataset (Chicco and Jurman,
+2020) to find out which clinical and demographic variables predict mortality
+during follow-up. Two complementary models, a logistic regression for the
+binary outcome and a Cox proportional hazards model for the time-to-event
+outcome, agreed on the same leading predictors.
+
+**Main findings.**
+
+1. Older age, lower ejection fraction and higher serum creatinine are
+strongly associated with mortality in both models. This matches the main
+result of Chicco and Jurman (2020): these three clinical variables already
+carry most of the predictive signal.
+2. Anaemia is a weaker but consistent predictor. It is borderline in the
+logistic regression but clearly significant in the Cox model, which has
+more power because it uses the timing of events.
+3. Sex, smoking, diabetes, hypertension, platelets and CPK are not
+significantly associated with mortality after adjustment.
+4. The logistic model achieved an AUC of around 0.80 and the Cox model a
+concordance of around 0.74. Both indicate good discrimination.
+5. The proportional hazards assumption holds reasonably well for the
+predictors we kept, so the hazard-ratio interpretation is valid.
+
+**Clinical implications.** In the routine management of heart failure
+patients, three readily available measurements (age, ejection fraction and
+serum creatinine) already capture most of the short-term prognostic
+information. This agrees with what is reported in the wider literature.
+
+**Limitations.**
+
+- The cohort is small (n = 299) and from a single geographic context, so the
+results may not generalise to other populations.
+- Follow-up is short (median around 115 days), so we cannot say anything
+about long-term survival.
+- The dataset contains only 13 variables. In real clinical practice, doctors use additional information (disease severity scores, treatment history, etc) that we don't have access to here. So our model is built on a relatively narrow slice of what's available to a real clinician.
+- When you measure performance on the same data you trained on, you get an optimistic number. To get an honest estimate, you would split the data and test on a held-out portion. We did not do this, so our AUC of 0.80 is probably a bit too good. (can drop to 0.75 on new data)
+
+
+# References
+
+- Agresti, A. (2018). *An introduction to categorical data analysis*. 3rd ed.
+John Wiley & Sons.
+- Chicco, D., & Jurman, G. (2020). *Machine learning can predict survival of
+patients with heart failure from serum creatinine and ejection fraction
+alone*. BMC Medical Informatics and Decision Making, 20, 16.
+https://doi.org/10.1186/s12911-020-1023-5
+- Collett, D. (2015). *Modelling survival data in medical research*. 3rd ed.
+CRC Press.
+- Etzioni, R., Mandel, M., & Gulati, R. (2020). *Statistics for Health Data
+Science*. Springer.
+- UCI Machine Learning Repository, dataset #519:
+https://archive.ics.uci.edu/dataset/519/heart+failure+clinical+records
